@@ -89,6 +89,22 @@ pyinstaller cpu_temp_widget.spec --noconfirm --clean
 - 可单独拷贝到其它 Windows 10/11 机器运行（仍是单文件，无需安装）
 - `run.log` 会生成在 exe 旁边，便于排查
 
+## Windows 11 24H2 / 内核隔离（HVCI）注意事项
+
+LHM 默认用 WinRing0 内核驱动读 CPU 温度/功率，而 WinRing0 在微软「易受攻击驱动阻止列表」里，
+**开启内核隔离（内存完整性，HVCI）的 Win11 24H2 会直接禁止它加载**——此时即使以管理员运行，
+CPU 温度/功率也全是 0（占用率、内存等用户态数据仍正常）。
+
+解决办法（二选一，推荐前者）：
+
+1. **安装 PawnIO**（微软签名、HVCI 兼容），LHM 0.9.5+ 检测到它会自动优先使用：
+   ```bash
+   # 下载后静默安装（需要一次 UAC）
+   curl -LO https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe
+   PawnIO_setup.exe -install -silent
+   ```
+2. 或关闭「Windows 安全中心 → 设备安全性 → 内核隔离 → 内存完整性」并重启（安全性降低，不推荐）。
+
 ## 兜底说明
 
 若嵌入式 LHM 库不可用（如移动到其它机器未带 `LibreHardwareMonitor/` 目录），
