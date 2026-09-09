@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from PyQt5.QtCore import Qt, QTimer, QPoint, QRectF
@@ -105,7 +105,7 @@ class Row:
     value: Optional[float]
     suffix: str = ""
     fmt: str = "{:.0f}"
-    color: QColor = COL_VAL_OK
+    color: QColor = field(default_factory=lambda: QColor(COL_VAL_OK))
 
 
 class TempWidget(QWidget):
