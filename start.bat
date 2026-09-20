@@ -1,5 +1,5 @@
 @echo off
-REM 启动 CPU 温度悬浮窗
+REM 启动 CPU 温度悬浮窗（旧版界面）。想要新版界面请用 start_modern.bat
 cd /d "%~dp0"
 python cpu_temp_widget.py
 if errorlevel 1 (

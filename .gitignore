@@ -14,6 +14,17 @@ dist/
 run.log
 *.log
 
+# 本机运行配置（窗口位置/透明度等，因人而异）
+config.json
+
+# 预览图：只保留 README 要用的几张
+screenshots/*.png
+!screenshots/normal.png
+!screenshots/stress.png
+!screenshots/mini.png
+!screenshots/real.png
+screenshots/config.json
+
 # 内置的第三方 LHM 库（体积大，不纳入版本管理）
 # 用户需按 README 自行下载或运行打包脚本获取
 LibreHardwareMonitor/
