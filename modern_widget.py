@@ -881,7 +881,7 @@ class TempWidget(QWidget):
         fm = QFontMetricsF(font)
         x = card.left() + self.PAD
 
-        def seg(label: str, value: str, col: QColor) -> None:
+        def seg(label: str, value: str, col: QColor, gap: str = "  ") -> None:
             nonlocal x
             if label:
                 p.setPen(_with_alpha(COL_FAINT, fade))
@@ -889,15 +889,18 @@ class TempWidget(QWidget):
                 x += fm.horizontalAdvance(label)
             p.setPen(_with_alpha(col, fade))
             p.drawText(QPointF(x, y + fm.ascent()), value)
-            x += fm.horizontalAdvance(value) + fm.horizontalAdvance("  ")
+            x += fm.horizontalAdvance(value) + fm.horizontalAdvance(gap)
 
-        # 有 CPU 就统计 CPU，否则退回 GPU（避免 CPU 传感器读不到时这里一片空白）
-        label, hist = "CPU", [v for v in self._hist_cpu if v is not None]
-        if not hist:
+        # 有 CPU 就统计 CPU，否则退回 GPU（CPU 传感器读不到时这里不至于空着）
+        # 阈值也跟着用对应硬件的，否则 GPU 68° 会被按 CPU 的 70℃ 门槛标成绿色
+        if [v for v in self._hist_cpu if v is not None]:
+            label, hist, warn, hot = "CPU", [v for v in self._hist_cpu if v is not None], CPU_WARN, CPU_HOT
+        else:
             label, hist = "GPU", [v for v in self._hist_gpu if v is not None]
+            warn, hot = GPU_WARN, GPU_HOT
         if hist:
-            seg(f"{label}均", f"{sum(hist) / len(hist):.0f}° ", COL_SUB)
-            seg("峰", f"{max(hist):.0f}°", temp_color(max(hist), CPU_WARN, CPU_HOT))
+            seg(f"{label}均", f"{sum(hist) / len(hist):.0f}°", COL_SUB)
+            seg("峰", f"{max(hist):.0f}°", temp_color(max(hist), warn, hot), gap="   ")
         if self._stats.gpu_fan:
             seg("风扇", f"{self._stats.gpu_fan:.0f}RPM", COL_SUB)
 
