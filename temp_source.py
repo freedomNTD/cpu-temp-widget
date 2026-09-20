@@ -38,6 +38,9 @@ _computer = None
 _computer_tried = False
 _roles: Optional[Dict[str, Any]] = None
 _read_count = 0
+# WMI 兜底在没有管理员权限时必然失败，而且每次要枚举命名空间（很慢，实测能到几十秒），
+# 所以整个进程只尝试一次。
+_wmi_tried = False
 # 内存"已用容量"这类 Data 传感器每次读取都要重新枚举内存条，比较慢，
 # 每 REFRESH_SLOW_EVERY 次刷新读一次就够了（占用率传感器很便宜，每次都读）。
 SLOW_EVERY = 10
@@ -91,13 +94,13 @@ def _get_computer():
         c.IsPsuEnabled = False
         c.Open()
         _computer = c
-        # 预热：LHM 部分传感器首次 Update 后值仍为 None，需要几次刷新才稳定
+        # 预热：部分传感器（CPU 温度/功率）要读过一次才有值。只刷 CPU/GPU 两个节点，
+        # 整棵树刷一遍在这个平台上要几十秒，不值得。
         try:
-            import time as _time
-            for _ in range(2):
-                for hw in c.Hardware:
+            for hw in c.Hardware:
+                t = str(hw.HardwareType)
+                if "Cpu" in t or "Gpu" in t:
                     hw.Update()
-                _time.sleep(0.3)
         except Exception:
             pass
         log.info("已加载嵌入式 LibreHardwareMonitor 库")
@@ -116,32 +119,44 @@ def _sname(s) -> str:
 
 
 def _val(s) -> Optional[float]:
-    """读一个传感器当前值；值为 None 时先更新所属硬件再读一次。
+    """读传感器当前值。
 
-    缓存过的传感器对象只要值没变旧，LHM 会直接返回上次的读数，
-    因此这里不会每次都触发完整刷新。
+    刷新由 _read_embedded 每轮显式 hw.Update() 负责，这里只把 .NET 数值取出来。
+    早期版本是"值为 None 才更新"，结果拿到一次缓存值后再也不会真正读硬件，
+    界面上的数字会一直不动 —— 不要改回那个写法。
     """
     try:
-        v = s.Value
-        if v is not None:
-            return float(v)
-        target = s.Hardware
-        if target is not None:
-            target.Update()
         v = s.Value
         return float(v) if v is not None else None
     except Exception:
         return None
 
 
+def _hardware_of(sensor):
+    """传感器所属的最顶层硬件（Update 会级联刷新，含子硬件）。"""
+    try:
+        hw = sensor.Hardware
+        while hw is not None:
+            parent = getattr(hw, "Parent", None)
+            if parent is None:
+                return hw
+            hw = parent
+    except Exception:
+        return None
+    return None
+
+
 def _build_roles(c) -> Dict[str, Any]:
     """扫描一次硬件树，把需要的传感器对象按角色缓存下来。
 
+    缓存的是 (传感器对象, 小写名字) 二元组：名字只在建缓存时取一次字符串，
+    之后每轮刷新就只用 .NET 的 Value，省掉大量跨语言属性访问。
+
     采用「按硬件类型分组 + 启发式选值」的通用策略，不依赖具体型号命名，
     自动兼容 Intel/AMD、独显/核显/APU、桌面/笔记本等不同配置：
-      CPU 温度: 优先封装温度（package/tctl），否则收集核心温度取最大值
+      CPU 温度: 优先封装温度（package/tctl/tdie），否则核心温度取最大值
                 （排除 "distance to tjmax"，那不是真实温度）
-      CPU 功率: 优先 package，否则取所有功率读数中的最大值
+      CPU 功率: 取所有功率读数中的最大值
       CPU 占用: 优先 "total"，否则各核心平均
       CPU 频率: 优先有效频率，否则平均核心频率
       GPU: 支持多块，取温度最高的那块；每项优先 "core"，否则最高读数
@@ -151,14 +166,32 @@ def _build_roles(c) -> Dict[str, Any]:
         "cpu_temp": [], "cpu_loads": [], "cpu_total_load": None,
         "cpu_powers": [], "cpu_freqs": [], "cores": 0,
         "gpus": [], "mem_load": [], "mem_used": [], "mem_total": None,
+        "hardware": [],          # 每轮需要 Update 的硬件节点（去重）
     }
+    seen_hw: List[Any] = []
+
+    def remember(hw) -> None:
+        """登记需要刷新的硬件（按最顶层节点去重）。"""
+        top = hw
+        try:
+            while getattr(top, "Parent", None) is not None:
+                top = top.Parent
+        except Exception:
+            pass
+        for k in seen_hw:
+            if k is top:
+                return
+        seen_hw.append(top)
 
     for hw in c.Hardware:
         htype = str(hw.HardwareType)
         is_cpu = "Cpu" in htype
         is_gpu = "Gpu" in htype
         is_mem = "Memory" in htype and "Virtual" not in htype and "Total" not in htype
+        if not (is_cpu or is_gpu or is_mem):
+            continue
 
+        remember(hw)
         sensors = list(hw.Sensors)
         for sub in hw.SubHardware:
             sensors.extend(sub.Sensors)
@@ -175,36 +208,37 @@ def _build_roles(c) -> Dict[str, Any]:
         for s in sensors:
             t = _stype(s)
             lname = _sname(s).lower()
+            item = (s, lname)
 
             if is_cpu:
                 if t == "Temperature":
                     if "distance" in lname:
                         continue
-                    roles["cpu_temp"].append(s)
+                    roles["cpu_temp"].append(item)
                 elif t == "Load":
                     if "total" in lname:
-                        roles["cpu_total_load"] = s
+                        roles["cpu_total_load"] = item
                     else:
-                        roles["cpu_loads"].append(s)
+                        roles["cpu_loads"].append(item)
                 elif t == "Power":
-                    roles["cpu_powers"].append(s)
+                    roles["cpu_powers"].append(item)
                 elif t == "Clock":
                     if "bus" not in lname and "pci" not in lname:
-                        roles["cpu_freqs"].append(s)
+                        roles["cpu_freqs"].append(item)
             elif is_gpu and ginfo is not None:
                 if t == "Temperature":
-                    ginfo["temp"].append(s)
+                    ginfo["temp"].append(item)
                 elif t == "Load":
-                    ginfo["load"].append((0 if "core" in lname else 1, s))
+                    ginfo["load"].append((0 if "core" in lname else 1, item))
                 elif t == "Power":
-                    ginfo["power"].append(s)
+                    ginfo["power"].append(item)
                 elif t == "Fan":
-                    ginfo["fan"].append(s)
+                    ginfo["fan"].append(item)
             elif is_mem:
                 if t == "Load" and "memory" in lname:
-                    roles["mem_load"].append(s)
+                    roles["mem_load"].append(item)
                 elif t == "Data" and "used" in lname:
-                    roles["mem_used"].append(s)
+                    roles["mem_used"].append(item)
 
         if is_mem and roles["mem_total"] is None:
             try:
@@ -221,13 +255,15 @@ def _build_roles(c) -> Dict[str, Any]:
             except Exception:
                 roles["cores"] = 0
 
+    roles["hardware"] = seen_hw
     # 每块 GPU 的占用候选按「core 优先」排序
     for g in roles["gpus"]:
         g["load"].sort(key=lambda x: x[0])
     log.info(
-        "传感器就绪: CPU 温度 %d / 占用 %d / 功率 %d / 频率 %d, GPU %d 块",
+        "传感器就绪: CPU 温度 %d / 占用 %d / 功率 %d / 频率 %d, GPU %d 块, 刷新节点 %d",
         len(roles["cpu_temp"]), len(roles["cpu_loads"]) + (1 if roles["cpu_total_load"] else 0),
         len(roles["cpu_powers"]), len(roles["cpu_freqs"]), len(roles["gpus"]),
+        len(roles["hardware"]),
     )
     return roles
 
@@ -237,7 +273,10 @@ def _first(values: List[float]) -> Optional[float]:
 
 
 def _read_embedded() -> Stats:
-    """从嵌入的 LHM 库一次性读取所有指标（使用缓存好的传感器对象）。"""
+    """从嵌入的 LHM 库读取所有指标。
+
+    每轮先显式刷新硬件节点（去重后只有 CPU/GPU/内存两三个），再读缓存传感器。
+    """
     global _roles, _read_count
     st = Stats()
     c = _get_computer()
@@ -251,30 +290,35 @@ def _read_embedded() -> Stats:
         read_slow = (_read_count % SLOW_EVERY) == 0
         _read_count += 1
 
+        # ★ 关键一步：每轮都要真正刷一遍硬件，否则 LHM 会把上次的值一直返回，
+        #   界面就会"不动"。这里只刷我们登记过的节点。
+        for hw in r["hardware"]:
+            try:
+                hw.Update()
+            except Exception:
+                pass
+
         # ---- CPU ----
-        temps = [v for v in (_val(s) for s in r["cpu_temp"]) if v is not None]
+        temps = [(lname, v) for lname, v in ((n, _val(s)) for s, n in r["cpu_temp"]) if v is not None]
         if temps:
-            st.cpu_temp_max = round(max(temps), 1)
+            st.cpu_temp_max = round(max(v for _, v in temps), 1)
             # 优先封装温度，取不到就退化为最高核心温度
-            pkg = [
-                v for s, v in zip(r["cpu_temp"], temps)
-                if any(k in _sname(s).lower() for k in ("package", "tctl", "tdie"))
-            ]
+            pkg = [v for n, v in temps if any(k in n for k in ("package", "tctl", "tdie"))]
             st.cpu_temp = round(pkg[0], 1) if pkg else st.cpu_temp_max
         if r["cpu_total_load"] is not None:
-            st.cpu_load = _val(r["cpu_total_load"])
+            st.cpu_load = _val(r["cpu_total_load"][0])
         if st.cpu_load is None:
-            loads = [v for v in (_val(s) for s in r["cpu_loads"]) if v is not None]
+            loads = [v for v in (_val(s) for s, _ in r["cpu_loads"]) if v is not None]
             if loads:
                 st.cpu_load = round(sum(loads) / len(loads), 1)
         if st.cpu_load is not None:
             st.cpu_load = round(st.cpu_load, 1)
 
-        powers = [v for v in (_val(s) for s in r["cpu_powers"]) if v is not None]
+        powers = [v for v in (_val(s) for s, _ in r["cpu_powers"]) if v is not None]
         if powers:
             st.cpu_power = round(max(powers), 1)
 
-        freqs = [v for v in (_val(s) for s in r["cpu_freqs"]) if v is not None]
+        freqs = [v for v in (_val(s) for s, _ in r["cpu_freqs"]) if v is not None]
         if freqs:
             st.cpu_freq = round(max(freqs) if len(freqs) == 1 else sum(freqs) / len(freqs), 0)
         st.cpu_cores = r["cores"] or None
@@ -282,13 +326,13 @@ def _read_embedded() -> Stats:
         # ---- GPU（多块取温度最高者显示）----
         best_temp = None
         for g in r["gpus"]:
-            gt = [v for v in (_val(s) for s in g["temp"]) if v is not None]
+            gt = [v for v in (_val(s) for s, _ in g["temp"]) if v is not None]
             g_max = max(gt) if gt else None
             if g_max is not None and (best_temp is None or g_max > best_temp):
                 best_temp = g_max
-                load = _first([v for v in (_val(s) for _, s in g["load"]) if v is not None])
-                pw = [v for v in (_val(s) for s in g["power"]) if v is not None]
-                fan = [v for v in (_val(s) for s in g["fan"]) if v is not None]
+                load = _first([v for v in (_val(s) for _, (s, _n) in g["load"]) if v is not None])
+                pw = [v for v in (_val(s) for s, _ in g["power"]) if v is not None]
+                fan = [v for v in (_val(s) for s, _ in g["fan"]) if v is not None]
                 st.gpu_temp = round(g_max, 1)
                 st.gpu_load = round(load, 1) if load is not None else None
                 st.gpu_power = round(max(pw), 1) if pw else None
@@ -297,16 +341,16 @@ def _read_embedded() -> Stats:
         if st.gpu_temp is None and r["gpus"]:
             # 温度读不到（如未装 PawnIO/内核隔离）时，用第一块卡补齐占用/功率
             g = r["gpus"][0]
-            load = _first([v for v in (_val(s) for _, s in g["load"]) if v is not None])
-            pw = [v for v in (_val(s) for s in g["power"]) if v is not None]
+            load = _first([v for v in (_val(s) for _, (s, _n) in g["load"]) if v is not None])
+            pw = [v for v in (_val(s) for s, _ in g["power"]) if v is not None]
             st.gpu_load = round(load, 1) if load is not None else None
             st.gpu_power = round(max(pw), 1) if pw else None
             st.gpu_name = g["name"]
 
         # ---- 内存 ----
         # 注意：LHM 的 Data 值单位是 GB（不是字节）
-        loads = [v for v in (_val(s) for s in r["mem_load"]) if v is not None]
-        used = [v for v in (_val(s) for s in r["mem_used"]) if v is not None] if read_slow else []
+        loads = [v for v in (_val(s) for s, _ in r["mem_load"]) if v is not None]
+        used = [v for v in (_val(s) for s, _ in r["mem_used"]) if v is not None] if read_slow else []
         total_gb = r["mem_total"]
         if total_gb:
             st.mem_total_gb = round(total_gb, 1)
@@ -391,9 +435,11 @@ def _via_psutil() -> Stats:
 
 def get_stats() -> Stats:
     """返回当前全部硬件指标。优先嵌入式 LHM，兜底 WMI/psutil。"""
+    global _wmi_tried
     st = _read_embedded()
-    # 若 LHM 没读到 CPU 温度，兜底
-    if st.cpu_temp is None:
+    # 若 LHM 没读到 CPU 温度，尝试 WMI 兜底（只试一次：没权限时它慢且必然失败）
+    if st.cpu_temp is None and not _wmi_tried:
+        _wmi_tried = True
         st.cpu_temp = _via_wmi_cpu_temp()
     # 内存容量/核心数等非传感器信息偶尔取不到，用 psutil 补齐
     if st.mem_total_gb is None or st.cpu_cores is None:

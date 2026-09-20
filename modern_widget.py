@@ -255,6 +255,14 @@ class Ring:
     frac: Optional[float] = None       # 环弧比例；None 时用 value/scale
     box: QRectF = None
 
+    def display(self) -> str:
+        """环心大字。频率过千换成 GHz（4.6 比 4569 好认得多）。"""
+        if self.value is None:
+            return "--"
+        if self.unit == "MHz" and self.value >= 1000:
+            return f"{self.value / 1000.0:.1f}"
+        return f"{self.value:.0f}"
+
 
 class RingView(QWidget):
     """整块界面都在一个 QWidget 里手绘，这里只负责算位置和画一个环。"""
@@ -322,19 +330,20 @@ class RingView(QWidget):
 
         # 环心主值（文字太宽时自动缩字号，保证不出环）
         ui = self.ui
-        text = "--" if value_shown is None else f"{value_shown:.0f}"
-        max_w = arc_rect.width() * 0.78
+        text = r.display()
+        unit = "GHz" if (r.unit == "MHz" and r.value is not None and r.value >= 1000) else r.unit
+        max_w = arc_rect.width() * 0.80
         pt = ui.f_display_pt
         while pt > 12:
-            f_main = QFont(ui.f_display, pt, QFont.DemiBold)
-            f_unit = QFont(ui.f_display, max(7, int(pt * 0.44)))
+            f_main = QFont(ui.f_display, pt, QFont.Bold)
+            f_unit = QFont(ui.f_display, max(9, int(pt * 0.42)))
             if (QFontMetricsF(f_main).horizontalAdvance(text)
-                    + QFontMetricsF(f_unit).horizontalAdvance(r.unit) + 2) <= max_w:
+                    + QFontMetricsF(f_unit).horizontalAdvance(unit) + 2) <= max_w:
                 break
             pt -= 2
         fm = QFontMetricsF(f_main)
         fmu = QFontMetricsF(f_unit)
-        uw = (fmu.horizontalAdvance(r.unit) + 2) if r.unit else 0
+        uw = (fmu.horizontalAdvance(unit) + 2) if unit else 0
         tw = fm.horizontalAdvance(text)
         total = tw + uw
         cy = circle.center().y()
@@ -342,41 +351,35 @@ class RingView(QWidget):
         p.setFont(f_main)
         p.setPen(_with_alpha(COL_VAL if r.value is not None else COL_NONE, fade))
         p.drawText(QPointF(circle.center().x() - total / 2, baseline_top + fm.ascent()), text)
-        if r.unit:
+        if unit:
             p.setFont(f_unit)
             p.setPen(_with_alpha(COL_SUB, fade))
             p.drawText(
-                QPointF(circle.center().x() - total / 2 + tw + 1, baseline_top + fm.ascent() - 1),
-                r.unit,
+                QPointF(circle.center().x() - total / 2 + tw + 2, baseline_top + fm.ascent() - 1),
+                unit,
             )
 
         # 环下标题 + 副值（迷你模式的文字在环右侧，由 _paint_mini 统一画）
         if ui._mini:
             return
-        sub_top = box.bottom() - 1
         p.setFont(QFont(ui.f_ui, ui.f_title_pt, QFont.DemiBold))
         p.setPen(_with_alpha(COL_TITLE, fade))
-        p.drawText(
-            QRectF(box.left(), sub_top, box.width(), 16),
-            Qt.AlignHCenter | Qt.AlignVCenter, r.title,
-        )
+        p.drawText(QRectF(box.left(), box.bottom(), box.width(), 19),
+                   Qt.AlignHCenter | Qt.AlignVCenter, r.title)
         if r.sub:
-            p.setFont(QFont(ui.f_ui, ui.f_small_pt))
-            fmx = QFontMetricsF(QFont(ui.f_ui, ui.f_small_pt))
-            parts = []
-            for label, val, col in r.sub:
-                parts.append((label, "--" if val is None else val, col))
-            text_w = sum(
-                fmx.horizontalAdvance(t) + (2 if i == 0 else 0)
-                for i, (_, t, _) in enumerate(parts)
-            ) + fmx.horizontalAdvance("  ") * max(0, len(parts) - 1)
+            f_sub = QFont(ui.f_ui, ui.f_sub_pt)
+            fmx = QFontMetricsF(f_sub)
+            p.setFont(f_sub)
+            parts = [(label, val, col) for label, val, col in r.sub]
+            gap = fmx.horizontalAdvance("   ")
+            text_w = sum(fmx.horizontalAdvance(t) for _, t, _ in parts) + gap * max(0, len(parts) - 1)
             x = box.center().x() - text_w / 2
-            y = sub_top + 16
+            y = box.bottom() + 20
             for i, (label, val, col) in enumerate(parts):
                 if i:
                     p.setPen(_with_alpha(COL_FAINT, fade))
-                    p.drawText(QPointF(x, y + fmx.ascent()), "  ")
-                    x += fmx.horizontalAdvance("  ")
+                    p.drawText(QPointF(x, y + fmx.ascent()), "   ")
+                    x += gap
                 if label:
                     p.setPen(_with_alpha(COL_FAINT, fade))
                     p.drawText(QPointF(x, y + fmx.ascent()), label)
@@ -390,11 +393,14 @@ class RingView(QWidget):
 # 主窗口
 # --------------------------------------------------------------------------- #
 class TempWidget(QWidget):
-    CARD_W = 330
-    PAD = 20
-    HEADER_H = 22
-    SPARK_H = 60
-    RING_H = 120
+    # 尺寸整体放大过一版：原来的字号（主值 24pt / 副值 8pt）在实际桌面上偏小
+    CARD_W = 380
+    CARD_H = 592       # = 24 + 26 + 96 + 6 + 2×(130环+38文字+38行距) + 脚注
+    PAD = 24
+    HEADER_H = 26
+    SPARK_H = 96
+    RING_H = 130
+    LABEL_H = 38          # 环下面"标题 + 副值"两行文字占的高度
 
     def __init__(self) -> None:
         super().__init__()
@@ -411,10 +417,10 @@ class TempWidget(QWidget):
         self._mini = bool(self.cfg.get("mini"))
         self._topmost = bool(self.cfg.get("topmost", True))
         self._hover_idx: Optional[int] = None
-        self._tick_left = 0
         self._warned_no_temp = False
         self._last_icon_temp: Optional[float] = None
         self._last_mem_used: Optional[float] = None
+        self._poll_count = 0
 
         # 历史曲线：最近 150 个采样点（约 2.5 分钟）
         self._hist_cpu: List[Optional[float]] = []
@@ -423,16 +429,48 @@ class TempWidget(QWidget):
 
         self.f_display = _pick_font(("Segoe UI Variable Display", "Segoe UI"))
         self.f_ui = _pick_font(("Segoe UI Variable Text", "Segoe UI"))
-        self.f_display_pt = 24
-        self.f_title_pt = 9
-        self.f_small_pt = 8
+        # 字号整体比第一版放大：主值 38pt、环标题 13pt、副值/脚注 12pt
+        self.f_display_pt = 38
+        self.f_title_pt = 13
+        self.f_sub_pt = 12
+        self.f_small_pt = 12
 
         self._init_window()
         self._build_rings()
 
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._on_tick)
-        self._timer.start(min(60, max(30, int(self.cfg.get("interval_ms", 1000)) // 10)))
+        # 两个独立定时器：取数按用户设定的间隔，动画固定 30ms 一帧。
+        # 合并成一个会互相拖累（取数耗时会顺延动画，动画帧也会推迟取数）。
+        self._poll_timer = QTimer(self)
+        self._poll_timer.timeout.connect(self._poll)
+        self._poll_timer.start(self._interval_ms())
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.timeout.connect(self._tick_anim)
+        self._anim_timer.start(30)
+
+    def _interval_ms(self) -> int:
+        return max(200, int(self.cfg.get("interval_ms", 1000)))
+
+    # ------------------------------------------------------------------ 定时
+    def _poll(self) -> None:
+        """定时取数。异常必须自己兜住：PyQt5 里槽函数抛异常会直接终止进程。"""
+        try:
+            self._poll_count += 1
+            self.refresh()
+            if self._poll_count <= 5 or self._poll_count % 60 == 0:
+                s = self._stats
+                log.info("第 %d 次取数: CPU %s° %s%% | GPU %s° %s%% | 内存 %s%%",
+                         self._poll_count, s.cpu_temp, s.cpu_load,
+                         s.gpu_temp, s.gpu_load, s.mem_load)
+        except Exception:
+            log.exception("取数出错")
+
+    def _tick_anim(self) -> None:
+        try:
+            if self._step_anim():
+                self.update()
+        except Exception:
+            log.exception("动画刷新出错")
 
     # ------------------------------------------------------------------ 窗口
     def _init_window(self) -> None:
@@ -453,9 +491,9 @@ class TempWidget(QWidget):
     def _apply_size(self) -> None:
         """高度按内容算，宽度固定；迷你模式只留两个温度环。"""
         if self._mini:
-            w, h = 268, 238
+            w, h = 300, 268
         else:
-            w, h = self.CARD_W, 452
+            w, h = self.CARD_W, self.CARD_H
         self.setFixedSize(w, h)
 
     def _restore_pos(self) -> None:
@@ -493,35 +531,28 @@ class TempWidget(QWidget):
         names = list(self.rings.keys())
         if self._mini:
             # 迷你模式：环在左、文字在右，两行紧凑排列
-            d = 80.0
+            d = 96.0
             for i, name in enumerate(names):
-                top = card.top() + 38 + i * (d + 16)
+                top = card.top() + 42 + i * (d + 20)
                 self.rings[name].set_box(QRectF(card.left() + self.PAD, top, d, d))
             return
 
-        gap_x, gap_y = 8.0, 24.0   # 行距要留出环下副值那一行
-        top = card.top() + self.PAD + self.HEADER_H + self.SPARK_H + 4
+        gap_x = 12.0
+        gap_y = 38.0        # 环下还有"标题 + 副值"两行文字
+        top = card.top() + self.PAD + self.HEADER_H + self.SPARK_H + 6
         area_w = card.width() - self.PAD * 2
         cell_w = (area_w - gap_x) / 2
         for i, name in enumerate(names):
             r, c = divmod(i, 2)
             box = QRectF(
                 card.left() + self.PAD + c * (cell_w + gap_x),
-                top + r * (self.RING_H + gap_y),
+                top + r * (self.RING_H + self.LABEL_H + gap_y),
                 cell_w,
                 self.RING_H,
             )
             self.rings[name].set_box(box)
 
     # ------------------------------------------------------------------ 数据
-    def _on_tick(self) -> None:
-        self._tick_left -= 1
-        if self._tick_left <= 0:
-            self._tick_left = max(1, int(self.cfg.get("interval_ms", 1000)) // 60)
-            self.refresh()
-        if self._step_anim():
-            self.update()
-
     def refresh(self) -> None:
         st = get_stats()
         # 内存"已用容量"是慢传感器（10 次读一次），中间几次沿用上次的值，
@@ -679,8 +710,16 @@ class TempWidget(QWidget):
             self._paint_footer(p, card, fade)
 
     def _paint_card(self, p: QPainter, card: QRectF) -> None:
-        """暗色玻璃卡片：竖向渐变 + 顶部高光 + 细边框。"""
-        radius = 18.0
+        """暗色玻璃卡片：外发光 + 竖向渐变 + 顶部高光 + 细边框。"""
+        radius = 22.0
+
+        # 外发光：卡片外侧一圈极淡的亮边，让悬浮窗从桌面上"浮"起来
+        for i, (spread, alpha) in enumerate(((6.0, 7), (3.0, 11))):
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(120, 170, 255, alpha), spread))
+            p.drawRoundedRect(card.adjusted(-spread / 2, -spread / 2, spread / 2, spread / 2),
+                              radius + spread / 2, radius + spread / 2)
+
         grad = QLinearGradient(card.topLeft(), card.bottomLeft())
         grad.setColorAt(0.0, COL_CARD_TOP)
         grad.setColorAt(1.0, COL_CARD_BOT)
@@ -689,42 +728,41 @@ class TempWidget(QWidget):
         p.drawRoundedRect(card, radius, radius)
 
         # 顶部一道高光，模拟玻璃反光
-        hl = QLinearGradient(card.topLeft(), QPointF(card.left(), card.top() + 90))
-        hl.setColorAt(0.0, QColor(255, 255, 255, 16))
+        hl = QLinearGradient(card.topLeft(), QPointF(card.left(), card.top() + 120))
+        hl.setColorAt(0.0, QColor(255, 255, 255, 20))
         hl.setColorAt(1.0, QColor(255, 255, 255, 0))
         clip = QPainterPath()
         clip.addRoundedRect(card, radius, radius)
         p.save()
         p.setClipPath(clip)
         p.setBrush(QBrush(hl))
-        p.drawRect(QRectF(card.left(), card.top(), card.width(), 90))
+        p.drawRect(QRectF(card.left(), card.top(), card.width(), 120))
         p.restore()
 
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(COL_CARD_EDGE, 1.0))
-        p.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+        p.setPen(QPen(COL_CARD_EDGE, 1.2))
+        p.drawRoundedRect(card.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
 
     def _paint_header(self, p: QPainter, card: QRectF, fade: float) -> None:
         y = card.top() + self.PAD
-        # 状态点：温度越高越红，并且轻微呼吸
+        # 状态点：颜色跟着 CPU 温度，温度越高越亮
         cpu = self._stats.cpu_temp
-        col = temp_color(cpu, CPU_WARN, CPU_HOT)
-        pulse = 0.65 if cpu is None else 0.55 + 0.35 * min(1.0, max(0.0, (cpu or 0) / 90.0))
-        r = 3.6
-        cx, cy = card.left() + self.PAD + r, y + 9
-        glow = QRadialGradient(QPointF(cx, cy), r * 3.2)
-        glow.setColorAt(0.0, _with_alpha(col, 0.55 * pulse))
+        col = temp_color(cpu, CPU_WARN, CPU_HOT) if cpu is not None else COL_NONE
+        r = 4.6
+        cx, cy = card.left() + self.PAD + r, y + 11
+        glow = QRadialGradient(QPointF(cx, cy), r * 3.6)
+        glow.setColorAt(0.0, _with_alpha(col, 0.5))
         glow.setColorAt(1.0, _with_alpha(col, 0.0))
         p.setPen(Qt.NoPen)
         p.setBrush(glow)
-        p.drawEllipse(QPointF(cx, cy), r * 3.2, r * 3.2)
+        p.drawEllipse(QPointF(cx, cy), r * 3.6, r * 3.6)
         p.setBrush(_with_alpha(col, 0.95))
         p.drawEllipse(QPointF(cx, cy), r, r)
 
-        p.setFont(QFont(self.f_ui, 11, QFont.DemiBold))
+        p.setFont(QFont(self.f_ui, 16, QFont.DemiBold))
         p.setPen(_with_alpha(COL_TITLE, fade))
         p.drawText(
-            QRectF(card.left() + self.PAD + 16, y, card.width() - self.PAD * 2 - 16, 20),
+            QRectF(cx + 15, y - 1, card.width() - self.PAD * 2 - 15, 24),
             Qt.AlignLeft | Qt.AlignVCenter, "硬件监控",
         )
 
@@ -734,7 +772,7 @@ class TempWidget(QWidget):
             p.setFont(QFont(self.f_ui, self.f_small_pt))
             p.setPen(_with_alpha(COL_FAINT, fade))
             p.drawText(
-                QRectF(card.right() - self.PAD - 90, y, 90, 20),
+                QRectF(card.right() - self.PAD - 90, y, 90, 24),
                 Qt.AlignRight | Qt.AlignVCenter, src,
             )
 
@@ -742,13 +780,19 @@ class TempWidget(QWidget):
     def _paint_spark(self, p: QPainter, card: QRectF, fade: float) -> None:
         box = QRectF(
             card.left() + self.PAD, card.top() + self.PAD + self.HEADER_H,
-            card.width() - self.PAD * 2, self.SPARK_H - 8,
+            card.width() - self.PAD * 2, self.SPARK_H - 10,
         )
         p.setPen(Qt.NoPen)
-        p.setBrush(_with_alpha(QColor(255, 255, 255, 8), fade))
-        p.drawRoundedRect(box, 10, 10)
+        p.setBrush(_with_alpha(QColor(255, 255, 255, 10), fade))
+        p.drawRoundedRect(box, 14, 14)
 
-        inner = box.adjusted(8, 7, -8, -7)
+        # 两条极淡的参考横线，让空曲线区不至于太空
+        p.setPen(QPen(_with_alpha(QColor(255, 255, 255, 12), fade), 1))
+        for k in (0.28, 0.72):
+            yy = box.top() + box.height() * k
+            p.drawLine(QPointF(box.left() + 10, yy), QPointF(box.right() - 10, yy))
+
+        inner = box.adjusted(10, 9, -10, -9)
         self._draw_series(p, inner, self._hist_gpu, temp_color(self._stats.gpu_temp, GPU_WARN, GPU_HOT), 0.10, fade)
         self._draw_series(p, inner, self._hist_cpu, temp_color(self._stats.cpu_temp, CPU_WARN, CPU_HOT), 0.16, fade)
 
@@ -757,14 +801,15 @@ class TempWidget(QWidget):
         if vals:
             lo, hi = self._series_range(vals)
             label = f"{lo:.0f}~{hi:.0f}°"
-            p.setFont(QFont(self.f_ui, self.f_small_pt))
-            fm = QFontMetricsF(QFont(self.f_ui, self.f_small_pt))
-            w = fm.horizontalAdvance(label) + 10
-            chip = QRectF(box.right() - w - 4, box.top() + 3, w, 15)
+            f_chip = QFont(self.f_ui, self.f_small_pt)
+            p.setFont(f_chip)
+            fm = QFontMetricsF(f_chip)
+            w = fm.horizontalAdvance(label) + 14
+            chip = QRectF(box.right() - w - 7, box.top() + 7, w, 20)
             p.setPen(Qt.NoPen)
-            p.setBrush(_with_alpha(QColor(13, 15, 22, 205), fade))
-            p.drawRoundedRect(chip, 7, 7)
-            p.setPen(_with_alpha(COL_FAINT, fade))
+            p.setBrush(_with_alpha(QColor(11, 13, 19, 215), fade))
+            p.drawRoundedRect(chip, 10, 10)
+            p.setPen(_with_alpha(COL_SUB, fade))
             p.drawText(chip, Qt.AlignCenter, label)
 
     @staticmethod
@@ -853,43 +898,33 @@ class TempWidget(QWidget):
             if view is None or view.ring.box is None:
                 continue
             box = view.ring.box
-            tx = box.right() + 16
+            tx = box.right() + 18
             tw = card.right() - self.PAD - tx
-            top = box.center().y() - 26
+            top = box.center().y() - 30
             ring = view.ring
 
-            p.setFont(QFont(self.f_ui, 10, QFont.DemiBold))
+            p.setFont(QFont(self.f_ui, 14, QFont.DemiBold))
             p.setPen(_with_alpha(COL_TITLE, fade))
-            p.drawText(QRectF(tx, top, tw, 16), Qt.AlignLeft | Qt.AlignVCenter, ring.title)
+            p.drawText(QRectF(tx, top, tw, 22), Qt.AlignLeft | Qt.AlignVCenter, ring.title)
 
-            sub = "  ".join(t for _, t, _ in (ring.sub or []) if t)
+            sub = "   ".join(t for _, t, _ in (ring.sub or []) if t)
             if sub:
-                p.setFont(QFont(self.f_ui, self.f_small_pt))
+                p.setFont(QFont(self.f_ui, self.f_sub_pt))
                 p.setPen(_with_alpha(COL_SUB, fade))
-                p.drawText(QRectF(tx, top + 19, tw, 14), Qt.AlignLeft | Qt.AlignVCenter, sub)
+                p.drawText(QRectF(tx, top + 24, tw, 20), Qt.AlignLeft | Qt.AlignVCenter, sub)
 
             if i == 0:
-                y = box.bottom() + 8
-                p.setPen(QPen(_with_alpha(QColor(255, 255, 255, 14), fade), 1))
+                y = box.bottom() + 14
+                p.setPen(QPen(_with_alpha(QColor(255, 255, 255, 16), fade), 1))
                 p.drawLine(QPointF(card.left() + self.PAD, y),
                            QPointF(card.right() - self.PAD, y))
 
     def _paint_footer(self, p: QPainter, card: QRectF, fade: float) -> None:
-        y = card.bottom() - self.PAD - 13
-        font = QFont(self.f_ui, self.f_small_pt)
+        y = card.bottom() - self.PAD - 16
+        font = QFont(self.f_ui, self.f_sub_pt)
         p.setFont(font)
         fm = QFontMetricsF(font)
         x = card.left() + self.PAD
-
-        def seg(label: str, value: str, col: QColor, gap: str = "  ") -> None:
-            nonlocal x
-            if label:
-                p.setPen(_with_alpha(COL_FAINT, fade))
-                p.drawText(QPointF(x, y + fm.ascent()), label)
-                x += fm.horizontalAdvance(label)
-            p.setPen(_with_alpha(col, fade))
-            p.drawText(QPointF(x, y + fm.ascent()), value)
-            x += fm.horizontalAdvance(value) + fm.horizontalAdvance(gap)
 
         # 有 CPU 就统计 CPU，否则退回 GPU（CPU 传感器读不到时这里不至于空着）
         # 阈值也跟着用对应硬件的，否则 GPU 68° 会被按 CPU 的 70℃ 门槛标成绿色
@@ -898,11 +933,30 @@ class TempWidget(QWidget):
         else:
             label, hist = "GPU", [v for v in self._hist_gpu if v is not None]
             warn, hot = GPU_WARN, GPU_HOT
+
+        segs = []
         if hist:
-            seg(f"{label}均", f"{sum(hist) / len(hist):.0f}°", COL_SUB)
-            seg("峰", f"{max(hist):.0f}°", temp_color(max(hist), warn, hot), gap="   ")
+            segs.append((f"{label}均", f"{sum(hist) / len(hist):.0f}°", COL_SUB))
+            segs.append(("峰", f"{max(hist):.0f}°", temp_color(max(hist), warn, hot)))
         if self._stats.gpu_fan:
-            seg("风扇", f"{self._stats.gpu_fan:.0f}RPM", COL_SUB)
+            segs.append(("风扇", f"{self._stats.gpu_fan:.0f}RPM", COL_SUB))
+        if not segs:
+            return
+
+        # 右对齐：左下角留给环的投影，视觉重心往中间收
+        gap_w = fm.horizontalAdvance("   ")
+        total_w = sum(fm.horizontalAdvance(l) + fm.horizontalAdvance(v) for l, v, _ in segs) \
+            + gap_w * (len(segs) - 1)
+        x = card.right() - self.PAD - total_w
+        for i, (label, val, col) in enumerate(segs):
+            if i:
+                x += gap_w
+            p.setPen(_with_alpha(COL_FAINT, fade))
+            p.drawText(QPointF(x, y + fm.ascent()), label)
+            x += fm.horizontalAdvance(label)
+            p.setPen(_with_alpha(col, fade))
+            p.drawText(QPointF(x, y + fm.ascent()), val)
+            x += fm.horizontalAdvance(val)
 
     # --------------------------------------------------------------- 交互
     def mousePressEvent(self, event: QMouseEvent) -> None:
@@ -987,7 +1041,7 @@ class TempWidget(QWidget):
 
     def set_interval(self, ms: int) -> None:
         self.cfg["interval_ms"] = int(ms)
-        self._timer.start(min(60, max(30, int(ms) // 10)))
+        self._poll_timer.start(self._interval_ms())
         save_config(self.cfg)
 
     def set_mini(self, enabled: bool) -> None:
